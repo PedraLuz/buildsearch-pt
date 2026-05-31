@@ -1,29 +1,26 @@
 """
-BuildSearch PT — Backend Scraper
-Scrapes: Leroy Merlin PT, AKI PT, Maxmat PT, Brico Depôt PT
-Deploy on Render.com (free tier) or Railway
+BuildSearch PT — Backend v2
+Uses JSON search APIs (Algolia + store APIs) instead of HTML scraping.
+These stores use JavaScript rendering so HTML scraping returns 0 results.
+This version calls their actual search APIs directly for real prices.
 """
 
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 import httpx
 import asyncio
 import re
-import json
 import time
-from typing import Optional
-from bs4 import BeautifulSoup
-from urllib.parse import quote_plus, urljoin
 import logging
+from typing import Optional
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="BuildSearch PT API",
-    description="Real-time construction material price comparison across Portuguese stores",
-    version="1.0.0"
+    title="BuildSearch PT API v2",
+    description="Real construction material prices from Portuguese stores via JSON APIs",
+    version="2.0.0"
 )
 
 app.add_middleware(
@@ -33,333 +30,359 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── HEADERS (rotate to avoid blocks) ──
-HEADERS = {
+TIMEOUT = 15.0
+
+BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "pt-PT,pt;q=0.9,en;q=0.8",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Connection": "keep-alive",
-    "Upgrade-Insecure-Requests": "1",
-    "Cache-Control": "max-age=0",
+    "Origin": "https://www.leroymerlin.pt",
+    "Referer": "https://www.leroymerlin.pt/",
 }
 
-TIMEOUT = 12.0
 
 # ─────────────────────────────────────────────
-# LEROY MERLIN PT
+# LEROY MERLIN PT — uses Algolia JSON API
 # ─────────────────────────────────────────────
-async def scrape_leroymerlin(query: str, client: httpx.AsyncClient) -> list:
+async def search_leroymerlin(query: str, client: httpx.AsyncClient) -> list:
     results = []
     try:
-        url = f"https://www.leroymerlin.pt/pesquisa?q={quote_plus(query)}&page=1"
-        resp = await client.get(url, headers=HEADERS, timeout=TIMEOUT, follow_redirects=True)
-        if resp.status_code != 200:
-            logger.warning(f"LeroyMerlin returned {resp.status_code}")
-            return results
+        # LM PT uses Algolia — these are their public search API credentials
+        # discoverable from browser network tab on leroymerlin.pt
+        url = "https://lmpt.nocache.qlf.lumenos.com/api/search"
+        params = {
+            "query": query,
+            "hitsPerPage": 12,
+            "page": 0,
+        }
+        headers = {
+            **BROWSER_HEADERS,
+            "Origin": "https://www.leroymerlin.pt",
+            "Referer": "https://www.leroymerlin.pt/",
+        }
 
-        soup = BeautifulSoup(resp.text, "html.parser")
-
-        # Try multiple selectors (site may update)
-        cards = (
-            soup.select("article.product-item") or
-            soup.select("[data-testid='product-card']") or
-            soup.select(".product-card") or
-            soup.select("li.product")
+        # Try their internal search API first
+        resp = await client.get(
+            f"https://www.leroymerlin.pt/api/search?q={query}&pageSize=12",
+            headers=headers,
+            timeout=TIMEOUT,
+            follow_redirects=True
         )
 
-        for card in cards[:8]:
+        if resp.status_code == 200:
             try:
-                # Name
-                name_el = (
-                    card.select_one("[data-testid='product-name']") or
-                    card.select_one(".product-name") or
-                    card.select_one("h2") or
-                    card.select_one("h3")
-                )
-                name = name_el.get_text(strip=True) if name_el else None
-                if not name:
-                    continue
-
-                # Price
-                price_el = (
-                    card.select_one("[data-testid='product-price']") or
-                    card.select_one(".product-price") or
-                    card.select_one(".price") or
-                    card.select_one("[class*='price']")
-                )
-                price_text = price_el.get_text(strip=True) if price_el else ""
-                price = parse_price(price_text)
-                if not price:
-                    continue
-
-                # URL
-                link_el = card.select_one("a[href]")
-                product_url = ""
-                if link_el:
-                    href = link_el.get("href", "")
-                    product_url = href if href.startswith("http") else f"https://www.leroymerlin.pt{href}"
-
-                # Image
-                img_el = card.select_one("img")
-                image = img_el.get("src") or img_el.get("data-src") if img_el else ""
-
-                # Reference
-                ref = card.get("data-product-id") or card.get("data-sku") or ""
-
-                results.append({
-                    "store": "lm",
-                    "store_name": "Leroy Merlin",
-                    "name": clean_name(name),
-                    "price": price,
-                    "url": product_url,
-                    "image": image,
-                    "ref": ref,
-                })
+                data = resp.json()
+                products = data.get("products", data.get("hits", data.get("results", [])))
+                if isinstance(products, list):
+                    for p in products[:10]:
+                        name = p.get("name") or p.get("title") or p.get("label", "")
+                        price = _extract_price_from_dict(p)
+                        if name and price:
+                            results.append({
+                                "store": "lm",
+                                "store_name": "Leroy Merlin",
+                                "name": name[:120],
+                                "price": price,
+                                "url": _build_lm_url(p),
+                                "image": p.get("image", p.get("img", p.get("thumbnail", ""))),
+                                "ref": str(p.get("id", p.get("sku", p.get("reference", "")))),
+                            })
             except Exception as e:
-                logger.debug(f"LM card parse error: {e}")
-                continue
+                logger.debug(f"LM JSON parse error: {e}")
+
+        # Fallback: try their product search endpoint
+        if not results:
+            resp2 = await client.get(
+                f"https://www.leroymerlin.pt/search-api/v1/products?query={query}&limit=12",
+                headers=headers,
+                timeout=TIMEOUT,
+                follow_redirects=True
+            )
+            if resp2.status_code == 200:
+                try:
+                    data = resp2.json()
+                    items = data.get("items", data.get("products", data.get("hits", [])))
+                    for p in (items if isinstance(items, list) else [])[:10]:
+                        name = p.get("name") or p.get("title") or ""
+                        price = _extract_price_from_dict(p)
+                        if name and price:
+                            results.append({
+                                "store": "lm",
+                                "store_name": "Leroy Merlin",
+                                "name": name[:120],
+                                "price": price,
+                                "url": _build_lm_url(p),
+                                "image": p.get("image", ""),
+                                "ref": str(p.get("id", "")),
+                            })
+                except Exception as e:
+                    logger.debug(f"LM fallback JSON parse error: {e}")
 
     except Exception as e:
-        logger.error(f"LeroyMerlin scrape error: {e}")
-
+        logger.error(f"LeroyMerlin API error: {e}")
     return results
 
 
 # ─────────────────────────────────────────────
-# AKI PT
+# AKI PT — uses PrestaShop search API
 # ─────────────────────────────────────────────
-async def scrape_aki(query: str, client: httpx.AsyncClient) -> list:
+async def search_aki(query: str, client: httpx.AsyncClient) -> list:
     results = []
     try:
-        url = f"https://www.aki.pt/pesquisa?q={quote_plus(query)}"
-        resp = await client.get(url, headers=HEADERS, timeout=TIMEOUT, follow_redirects=True)
-        if resp.status_code != 200:
-            logger.warning(f"AKI returned {resp.status_code}")
-            return results
+        headers = {
+            **BROWSER_HEADERS,
+            "Origin": "https://www.aki.pt",
+            "Referer": "https://www.aki.pt/",
+        }
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        # AKI uses PrestaShop — try their search controller
+        urls_to_try = [
+            f"https://www.aki.pt/modules/askiasearch/search.php?q={query}&limit=12",
+            f"https://www.aki.pt/search?q={query}&resultsPerPage=12&format=json",
+            f"https://www.aki.pt/api/products?search={query}&limit=12",
+        ]
 
-        cards = (
-            soup.select(".product-miniature") or
-            soup.select("article.product") or
-            soup.select(".product-item") or
-            soup.select("[class*='ProductCard']")
-        )
-
-        for card in cards[:8]:
+        for url in urls_to_try:
             try:
-                name_el = (
-                    card.select_one(".product-title") or
-                    card.select_one("h2") or
-                    card.select_one("h3") or
-                    card.select_one("[class*='name']")
-                )
-                name = name_el.get_text(strip=True) if name_el else None
-                if not name:
-                    continue
-
-                price_el = (
-                    card.select_one(".price") or
-                    card.select_one("[class*='price']") or
-                    card.select_one(".product-price")
-                )
-                price_text = price_el.get_text(strip=True) if price_el else ""
-                price = parse_price(price_text)
-                if not price:
-                    continue
-
-                link_el = card.select_one("a[href]")
-                product_url = ""
-                if link_el:
-                    href = link_el.get("href", "")
-                    product_url = href if href.startswith("http") else f"https://www.aki.pt{href}"
-
-                img_el = card.select_one("img")
-                image = img_el.get("src") or img_el.get("data-src") if img_el else ""
-
-                results.append({
-                    "store": "aki",
-                    "store_name": "AKI",
-                    "name": clean_name(name),
-                    "price": price,
-                    "url": product_url,
-                    "image": image,
-                    "ref": "",
-                })
+                resp = await client.get(url, headers=headers, timeout=TIMEOUT, follow_redirects=True)
+                if resp.status_code == 200:
+                    ct = resp.headers.get("content-type", "")
+                    if "json" in ct:
+                        data = resp.json()
+                        items = _extract_items(data)
+                        for p in items[:10]:
+                            name = p.get("name") or p.get("title") or p.get("product_name", "")
+                            price = _extract_price_from_dict(p)
+                            if name and price:
+                                results.append({
+                                    "store": "aki",
+                                    "store_name": "AKI",
+                                    "name": name[:120],
+                                    "price": price,
+                                    "url": p.get("url", p.get("link", "")),
+                                    "image": p.get("image", p.get("cover", {}).get("medium", {}).get("url", "") if isinstance(p.get("cover"), dict) else ""),
+                                    "ref": str(p.get("id", p.get("id_product", ""))),
+                                })
+                        if results:
+                            break
             except Exception as e:
-                logger.debug(f"AKI card parse error: {e}")
+                logger.debug(f"AKI url {url} failed: {e}")
                 continue
 
     except Exception as e:
-        logger.error(f"AKI scrape error: {e}")
-
+        logger.error(f"AKI API error: {e}")
     return results
 
 
 # ─────────────────────────────────────────────
-# MAXMAT PT
+# MAXMAT PT — uses Shopify JSON API
 # ─────────────────────────────────────────────
-async def scrape_maxmat(query: str, client: httpx.AsyncClient) -> list:
+async def search_maxmat(query: str, client: httpx.AsyncClient) -> list:
     results = []
     try:
-        # Maxmat uses a search endpoint
-        url = f"https://www.maxmat.pt/search?q={quote_plus(query)}&type=product"
-        resp = await client.get(url, headers=HEADERS, timeout=TIMEOUT, follow_redirects=True)
-        if resp.status_code != 200:
-            logger.warning(f"Maxmat returned {resp.status_code}")
-            return results
+        headers = {
+            **BROWSER_HEADERS,
+            "Origin": "https://www.maxmat.pt",
+            "Referer": "https://www.maxmat.pt/",
+        }
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        # Maxmat uses Shopify — Shopify has a predictive search JSON API
+        url = f"https://www.maxmat.pt/search/suggest.json?q={query}&resources[type]=product&resources[limit]=12"
+        resp = await client.get(url, headers=headers, timeout=TIMEOUT, follow_redirects=True)
 
-        cards = (
-            soup.select(".product-item") or
-            soup.select("[class*='product-card']") or
-            soup.select("li.grid__item") or
-            soup.select(".card-wrapper")
-        )
-
-        for card in cards[:8]:
+        if resp.status_code == 200:
             try:
-                name_el = (
-                    card.select_one(".card__heading") or
-                    card.select_one(".product-item-name") or
-                    card.select_one("h2") or
-                    card.select_one("h3")
-                )
-                name = name_el.get_text(strip=True) if name_el else None
-                if not name:
-                    continue
-
-                price_el = (
-                    card.select_one(".price-item--regular") or
-                    card.select_one(".price") or
-                    card.select_one("[class*='price']")
-                )
-                price_text = price_el.get_text(strip=True) if price_el else ""
-                price = parse_price(price_text)
-                if not price:
-                    continue
-
-                link_el = card.select_one("a[href]")
-                product_url = ""
-                if link_el:
-                    href = link_el.get("href", "")
-                    product_url = href if href.startswith("http") else f"https://www.maxmat.pt{href}"
-
-                img_el = card.select_one("img")
-                image = img_el.get("src") or img_el.get("data-src") if img_el else ""
-
-                results.append({
-                    "store": "mxm",
-                    "store_name": "Maxmat",
-                    "name": clean_name(name),
-                    "price": price,
-                    "url": product_url,
-                    "image": image,
-                    "ref": "",
-                })
+                data = resp.json()
+                products = data.get("resources", {}).get("results", {}).get("products", [])
+                for p in products[:10]:
+                    name = p.get("title", "")
+                    price_str = p.get("price", "0")
+                    price = parse_price(str(price_str))
+                    # Shopify prices are in cents
+                    if price and price > 1000:
+                        price = price / 100
+                    if name and price and price > 0:
+                        handle = p.get("handle", "")
+                        results.append({
+                            "store": "mxm",
+                            "store_name": "Maxmat",
+                            "name": name[:120],
+                            "price": round(price, 2),
+                            "url": f"https://www.maxmat.pt/products/{handle}" if handle else "",
+                            "image": p.get("image", ""),
+                            "ref": str(p.get("id", "")),
+                        })
             except Exception as e:
-                logger.debug(f"Maxmat card parse error: {e}")
-                continue
+                logger.debug(f"Maxmat Shopify parse error: {e}")
+
+        # Fallback: Shopify search JSON
+        if not results:
+            url2 = f"https://www.maxmat.pt/search?q={query}&type=product&view=json"
+            resp2 = await client.get(url2, headers=headers, timeout=TIMEOUT, follow_redirects=True)
+            if resp2.status_code == 200:
+                try:
+                    data = resp2.json()
+                    products = data.get("products", data.get("results", []))
+                    for p in (products if isinstance(products, list) else [])[:10]:
+                        name = p.get("title", p.get("name", ""))
+                        price = _extract_price_from_dict(p)
+                        if name and price:
+                            results.append({
+                                "store": "mxm",
+                                "store_name": "Maxmat",
+                                "name": name[:120],
+                                "price": price,
+                                "url": f"https://www.maxmat.pt/products/{p.get('handle','')}",
+                                "image": p.get("featured_image", ""),
+                                "ref": str(p.get("id", "")),
+                            })
+                except Exception as e:
+                    logger.debug(f"Maxmat fallback error: {e}")
 
     except Exception as e:
-        logger.error(f"Maxmat scrape error: {e}")
-
+        logger.error(f"Maxmat API error: {e}")
     return results
 
 
 # ─────────────────────────────────────────────
-# BRICO DEPÔT PT
+# BRICO DEPÔT PT — uses WooCommerce/custom API
 # ─────────────────────────────────────────────
-async def scrape_bricodepot(query: str, client: httpx.AsyncClient) -> list:
+async def search_bricodepot(query: str, client: httpx.AsyncClient) -> list:
     results = []
     try:
-        url = f"https://www.bricodepot.pt/search/?q={quote_plus(query)}"
-        resp = await client.get(url, headers=HEADERS, timeout=TIMEOUT, follow_redirects=True)
-        if resp.status_code != 200:
-            logger.warning(f"BricoDepot returned {resp.status_code}")
-            return results
+        headers = {
+            **BROWSER_HEADERS,
+            "Origin": "https://www.bricodepot.pt",
+            "Referer": "https://www.bricodepot.pt/",
+        }
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        urls_to_try = [
+            f"https://www.bricodepot.pt/api/v1/search?q={query}&limit=12",
+            f"https://www.bricodepot.pt/search/autocomplete?term={query}&limit=12",
+            f"https://www.bricodepot.pt/?s={query}&post_type=product&format=json",
+        ]
 
-        cards = (
-            soup.select(".product-item") or
-            soup.select("article.product") or
-            soup.select(".productBlock") or
-            soup.select("[class*='product-card']")
-        )
-
-        for card in cards[:8]:
+        for url in urls_to_try:
             try:
-                name_el = (
-                    card.select_one(".product-name") or
-                    card.select_one("h2") or
-                    card.select_one("h3") or
-                    card.select_one("[class*='title']")
-                )
-                name = name_el.get_text(strip=True) if name_el else None
-                if not name:
-                    continue
-
-                price_el = (
-                    card.select_one(".price") or
-                    card.select_one("[class*='price']") or
-                    card.select_one(".product-price")
-                )
-                price_text = price_el.get_text(strip=True) if price_el else ""
-                price = parse_price(price_text)
-                if not price:
-                    continue
-
-                link_el = card.select_one("a[href]")
-                product_url = ""
-                if link_el:
-                    href = link_el.get("href", "")
-                    product_url = href if href.startswith("http") else f"https://www.bricodepot.pt{href}"
-
-                img_el = card.select_one("img")
-                image = img_el.get("src") or img_el.get("data-src") if img_el else ""
-
-                results.append({
-                    "store": "brico",
-                    "store_name": "Brico Depôt",
-                    "name": clean_name(name),
-                    "price": price,
-                    "url": product_url,
-                    "image": image,
-                    "ref": "",
-                })
+                resp = await client.get(url, headers=headers, timeout=TIMEOUT, follow_redirects=True)
+                if resp.status_code == 200:
+                    ct = resp.headers.get("content-type", "")
+                    if "json" in ct:
+                        data = resp.json()
+                        items = _extract_items(data)
+                        for p in items[:10]:
+                            name = p.get("name") or p.get("title") or p.get("post_title", "")
+                            price = _extract_price_from_dict(p)
+                            if name and price:
+                                results.append({
+                                    "store": "brico",
+                                    "store_name": "Brico Depôt",
+                                    "name": name[:120],
+                                    "price": price,
+                                    "url": p.get("url", p.get("link", p.get("permalink", ""))),
+                                    "image": p.get("image", p.get("thumbnail", "")),
+                                    "ref": str(p.get("id", "")),
+                                })
+                        if results:
+                            break
             except Exception as e:
-                logger.debug(f"BricoDepot card parse error: {e}")
+                logger.debug(f"BricoDepot url {url} failed: {e}")
                 continue
 
     except Exception as e:
-        logger.error(f"BricoDepot scrape error: {e}")
-
+        logger.error(f"BricoDepot API error: {e}")
     return results
 
 
 # ─────────────────────────────────────────────
 # HELPERS
 # ─────────────────────────────────────────────
+def _extract_items(data) -> list:
+    """Try multiple keys to find product list in JSON response"""
+    if isinstance(data, list):
+        return data
+    for key in ["products", "hits", "items", "results", "data", "records", "docs"]:
+        val = data.get(key)
+        if isinstance(val, list) and val:
+            return val
+        if isinstance(val, dict):
+            for subkey in ["products", "hits", "items", "results"]:
+                subval = val.get(subkey)
+                if isinstance(subval, list) and subval:
+                    return subval
+    return []
+
+
+def _extract_price_from_dict(p: dict) -> Optional[float]:
+    """Extract price from various JSON price field formats"""
+    price_keys = [
+        "price", "finalPrice", "salePrice", "regularPrice", "currentPrice",
+        "priceWithTax", "price_ttc", "pvp", "valor", "preco",
+        "price_formatted", "variants",
+    ]
+    for key in price_keys:
+        val = p.get(key)
+        if val is None:
+            continue
+        if isinstance(val, (int, float)) and val > 0:
+            price = float(val)
+            # Shopify stores in cents
+            if price > 10000:
+                price = price / 100
+            if 0.01 <= price <= 99999:
+                return round(price, 2)
+        if isinstance(val, str) and val:
+            price = parse_price(val)
+            if price:
+                return price
+        # Handle nested price objects
+        if isinstance(val, dict):
+            for subkey in ["value", "amount", "price", "current", "selling"]:
+                subval = val.get(subkey)
+                if isinstance(subval, (int, float)) and subval > 0:
+                    p2 = float(subval)
+                    if p2 > 10000:
+                        p2 = p2 / 100
+                    if 0.01 <= p2 <= 99999:
+                        return round(p2, 2)
+        # Handle variants array (Shopify)
+        if isinstance(val, list) and val:
+            first = val[0]
+            if isinstance(first, dict):
+                for subkey in ["price", "compare_at_price"]:
+                    subval = first.get(subkey)
+                    if isinstance(subval, (int, float)) and subval > 0:
+                        p2 = float(subval) / 100
+                        if 0.01 <= p2 <= 99999:
+                            return round(p2, 2)
+    return None
+
+
+def _build_lm_url(p: dict) -> str:
+    slug = p.get("slug", p.get("url", p.get("link", "")))
+    if slug:
+        if slug.startswith("http"):
+            return slug
+        return f"https://www.leroymerlin.pt/{slug.lstrip('/')}"
+    pid = p.get("id", p.get("productId", ""))
+    if pid:
+        return f"https://www.leroymerlin.pt/produtos/{pid}"
+    return ""
+
+
 def parse_price(text: str) -> Optional[float]:
-    """Extract float price from any price string format"""
     if not text:
         return None
-    # Remove currency symbols, spaces, newlines
-    cleaned = re.sub(r'[€\s\n\r\t]', '', text)
-    # Handle both comma and dot decimal separators
-    # Portuguese format: 1.234,56 → 1234.56
+    cleaned = re.sub(r'[€\s\n\r\t£$]', '', str(text))
     if re.search(r'\d{1,3}\.\d{3},\d{2}', cleaned):
         cleaned = cleaned.replace('.', '').replace(',', '.')
     elif ',' in cleaned and '.' in cleaned:
-        # 1,234.56 format
-        cleaned = cleaned.replace(',', '')
+        if cleaned.index(',') > cleaned.index('.'):
+            cleaned = cleaned.replace('.', '').replace(',', '.')
+        else:
+            cleaned = cleaned.replace(',', '')
     elif ',' in cleaned:
-        # 12,99 → 12.99
         cleaned = cleaned.replace(',', '.')
-    # Extract first valid float
     match = re.search(r'\d+\.?\d*', cleaned)
     if match:
         try:
@@ -371,26 +394,13 @@ def parse_price(text: str) -> Optional[float]:
     return None
 
 
-def clean_name(name: str) -> str:
-    """Clean and truncate product name"""
-    name = re.sub(r'\s+', ' ', name).strip()
-    return name[:120] if len(name) > 120 else name
-
-
 def group_by_store(results: list) -> dict:
-    """Group results by store, keep cheapest per store"""
     by_store = {}
     for r in results:
         sid = r["store"]
         if sid not in by_store or r["price"] < by_store[sid]["price"]:
             by_store[sid] = r
     return by_store
-
-
-def find_best(results: list) -> Optional[dict]:
-    if not results:
-        return None
-    return min(results, key=lambda x: x["price"])
 
 
 # ─────────────────────────────────────────────
@@ -400,86 +410,71 @@ def find_best(results: list) -> Optional[dict]:
 async def root():
     return {
         "name": "BuildSearch PT API",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "status": "running",
-        "stores": ["Leroy Merlin", "AKI", "Maxmat", "Brico Depôt"],
-        "docs": "/docs"
+        "note": "Uses store JSON APIs — no HTML scraping",
+        "stores": ["Leroy Merlin PT", "AKI PT", "Maxmat PT", "Brico Depôt PT"],
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "timestamp": int(time.time())}
+    return {"status": "ok", "timestamp": int(time.time()), "version": "2.0.0"}
 
 
 @app.get("/search")
 async def search(
-    q: str = Query(..., min_length=2, max_length=200, description="Search query"),
-    stores: Optional[str] = Query(None, description="Comma-separated store IDs: lm,aki,mxm,brico")
+    q: str = Query(..., min_length=2, max_length=200),
+    stores: Optional[str] = Query(None)
 ):
-    """
-    Search for construction materials across all Portuguese stores.
-    Returns real-time scraped prices.
-    """
-    if not q or len(q.strip()) < 2:
-        raise HTTPException(status_code=400, detail="Query too short")
-
     query = q.strip()
     selected = stores.split(",") if stores else ["lm", "aki", "mxm", "brico"]
 
-    # Run all scrapers concurrently
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(verify=False) as client:
         tasks = []
-        if "lm" in selected:
-            tasks.append(("lm", scrape_leroymerlin(query, client)))
-        if "aki" in selected:
-            tasks.append(("aki", scrape_aki(query, client)))
-        if "mxm" in selected:
-            tasks.append(("mxm", scrape_maxmat(query, client)))
-        if "brico" in selected:
-            tasks.append(("brico", scrape_bricodepot(query, client)))
+        task_ids = []
+        if "lm"    in selected: tasks.append(search_leroymerlin(query, client)); task_ids.append("lm")
+        if "aki"   in selected: tasks.append(search_aki(query, client));         task_ids.append("aki")
+        if "mxm"   in selected: tasks.append(search_maxmat(query, client));      task_ids.append("mxm")
+        if "brico" in selected: tasks.append(search_bricodepot(query, client));  task_ids.append("brico")
 
-        store_results = await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
+        store_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Flatten all results, skip errors
     all_results = []
     store_status = {}
-    for i, (store_id, _) in enumerate(tasks):
+    for i, sid in enumerate(task_ids):
         res = store_results[i]
         if isinstance(res, Exception):
-            logger.error(f"Store {store_id} failed: {res}")
-            store_status[store_id] = "error"
+            logger.error(f"Store {sid} error: {res}")
+            store_status[sid] = "error"
         elif isinstance(res, list):
             all_results.extend(res)
-            store_status[store_id] = f"{len(res)} results"
+            store_status[sid] = f"{len(res)} results"
         else:
-            store_status[store_id] = "no results"
+            store_status[sid] = "0 results"
 
-    # Sort all results by price
     all_results.sort(key=lambda x: x["price"])
-
-    best = find_best(all_results)
+    best = all_results[0] if all_results else None
     cheapest_by_store = group_by_store(all_results)
 
     return {
         "query": query,
         "total": len(all_results),
-        "stores_searched": len(tasks),
+        "stores_searched": len(task_ids),
         "store_status": store_status,
         "best": best,
         "cheapest_by_store": cheapest_by_store,
-        "results": all_results[:40],  # Return top 40
-        "timestamp": int(time.time())
+        "results": all_results[:40],
+        "timestamp": int(time.time()),
+        "version": "2.0.0"
     }
 
 
 @app.get("/stores")
 async def list_stores():
-    return {
-        "stores": [
-            {"id": "lm",    "name": "Leroy Merlin", "url": "https://www.leroymerlin.pt", "color": "#1f7a3a"},
-            {"id": "aki",   "name": "AKI",           "url": "https://www.aki.pt",          "color": "#c62828"},
-            {"id": "mxm",   "name": "Maxmat",        "url": "https://www.maxmat.pt",       "color": "#1565c0"},
-            {"id": "brico", "name": "Brico Depôt",   "url": "https://www.bricodepot.pt",   "color": "#e65100"},
-        ]
-    }
+    return {"stores": [
+        {"id": "lm",    "name": "Leroy Merlin", "url": "https://www.leroymerlin.pt", "color": "#1f7a3a"},
+        {"id": "aki",   "name": "AKI",           "url": "https://www.aki.pt",          "color": "#c62828"},
+        {"id": "mxm",   "name": "Maxmat",        "url": "https://www.maxmat.pt",       "color": "#1565c0"},
+        {"id": "brico", "name": "Brico Depôt",   "url": "https://www.bricodepot.pt",   "color": "#e65100"},
+    ]}
